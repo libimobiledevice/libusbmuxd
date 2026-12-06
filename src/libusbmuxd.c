@@ -908,6 +908,23 @@ static int send_pair_record_packet(int sfd, uint32_t tag, const char* msgtype, c
  * A reference to a populated usbmuxd_event_t with information about the event
  * and the corresponding device will be passed to the callback function.
  */
+/* caller must hold listener_mutex */
+static void generate_event_locked(const usbmuxd_device_info_t *dev, enum usbmuxd_event_type event)
+{
+	usbmuxd_event_t ev;
+
+	if (!dev) {
+		return;
+	}
+
+	ev.event = event;
+	memcpy(&ev.device, dev, sizeof(usbmuxd_device_info_t));
+
+	FOREACH(struct usbmuxd_subscription_context* context, &listeners) {
+		context->callback(&ev, context->user_data);
+	} ENDFOREACH
+}
+
 static void generate_event(const usbmuxd_device_info_t *dev, enum usbmuxd_event_type event)
 {
 	usbmuxd_event_t ev;
@@ -1105,11 +1122,13 @@ static int get_next_event(int sfd)
 		// when then usbmuxd connection fails,
 		// generate remove events for every device that
 		// is still present so applications know about it
+		mutex_lock(&listener_mutex);
 		FOREACH(usbmuxd_device_info_t *dev, &devices) {
-			generate_event(dev, UE_DEVICE_REMOVE);
+			generate_event_locked(dev, UE_DEVICE_REMOVE);
 			collection_remove(&devices, dev);
 			free(dev);
 		} ENDFOREACH
+		mutex_unlock(&listener_mutex);
 		return -EIO;
 	}
 
@@ -1120,8 +1139,10 @@ static int get_next_event(int sfd)
 
 	if (hdr.message == MESSAGE_DEVICE_ADD) {
 		usbmuxd_device_info_t *devinfo = (usbmuxd_device_info_t*)payload;
+		mutex_lock(&listener_mutex);
 		collection_add(&devices, devinfo);
-		generate_event(devinfo, UE_DEVICE_ADD);
+		generate_event_locked(devinfo, UE_DEVICE_ADD);
+		mutex_unlock(&listener_mutex);
 		payload = NULL;
 	} else if (hdr.message == MESSAGE_DEVICE_REMOVE) {
 		uint32_t handle;
@@ -1129,14 +1150,16 @@ static int get_next_event(int sfd)
 
 		memcpy(&handle, payload, sizeof(uint32_t));
 
+		mutex_lock(&listener_mutex);
 		devinfo = devices_find(handle);
 		if (!devinfo) {
 			LIBUSBMUXD_DEBUG(1, "%s: WARNING: got device remove message for handle %d, but couldn't find the corresponding handle in the device list. This event will be ignored.\n", __func__, handle);
 		} else {
-			generate_event(devinfo, UE_DEVICE_REMOVE);
+			generate_event_locked(devinfo, UE_DEVICE_REMOVE);
 			collection_remove(&devices, devinfo);
 			free(devinfo);
 		}
+		mutex_unlock(&listener_mutex);
 	} else if (hdr.message == MESSAGE_DEVICE_PAIRED) {
 		uint32_t handle;
 		usbmuxd_device_info_t *devinfo;
@@ -1175,7 +1198,9 @@ static void device_monitor_cleanup(void* data)
  */
 static void *device_monitor(void *data)
 {
+	mutex_lock(&listener_mutex);
 	collection_init(&devices);
+	mutex_unlock(&listener_mutex);
 
 #ifdef HAVE_THREAD_CLEANUP
 	thread_cleanup_push(device_monitor_cleanup, NULL);
